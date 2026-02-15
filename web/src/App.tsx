@@ -60,10 +60,10 @@ function App() {
             <div className="row" style={{ justifyContent: 'space-between', gap: 12 }}>
               <div>
                 <div className="encTitle">{encounter?.title ?? 'Unknown Encounter'}</div>
-                <div className="encSub">
-                  Node {run.nodeId} | phase={run.phase} | kind={encounter?.kind}
-                  {run.combat ? ` | turn=${run.combat.turn} | round=${run.combat.round}` : ''}
-                </div>
+            <div className="encSub">
+              Node {run.nodeId} | phase={run.phase} | kind={encounter?.kind}
+                  {run.combat ? ` | round=${run.combat.round}` : ''}
+            </div>
               </div>
               <button className="btn btnSecondary" onClick={() => setRun(null)}>
                 End Run
@@ -84,12 +84,15 @@ function App() {
                 ? encounter?.options
                     .filter((o) => o.allowedPhases.includes(run.phase))
                     .map((o) => {
+                      const pcEco = run.combat?.economyById['pc1']
+                      const needsOffhandEnabled = o.id === 'attack_handaxe_off'
+                      const isDual = run.player.loadout === 'dual_handaxe'
                       const disabled =
-                        run.combat?.turn === 'enemy' ||
-                        (o.cost?.action && !run.combat?.economy.actionAvailable) ||
-                        (o.cost?.bonus && !run.combat?.economy.bonusAvailable)
+                        (o.cost?.action && run.combat && !pcEco?.actionAvailable) ||
+                        (o.cost?.bonus && run.combat && !pcEco?.bonusAvailable) ||
+                        (needsOffhandEnabled && (!isDual || (run.combat && !run.combat.pcMadeLightWeaponAttackThisTurn)))
                       return (
-                        <button key={o.id} className="btn" onClick={() => onOption(o.id)} disabled={disabled}>
+                        <button key={o.id} className="btn" onClick={() => onOption(o.id)} disabled={Boolean(disabled)}>
                           {o.label}
                         </button>
                       )
@@ -117,6 +120,8 @@ function App() {
               <div className="v">{run.player.ragesRemaining}</div>
               <div className="k">Rage</div>
               <div className="v">{run.player.rageActive ? 'active' : 'off'}</div>
+              <div className="k">Loadout</div>
+              <div className="v">{run.player.loadout}</div>
               <div className="k">GP</div>
               <div className="v">{run.wallet.gp}</div>
               <div className="k">PP</div>
@@ -126,15 +131,27 @@ function App() {
             {run.combat ? (
               <>
                 <div className="sectionTitle" style={{ marginTop: 16 }}>
-                  Enemy
+                  Combat
                 </div>
                 <div className="kv">
-                  <div className="k">Name</div>
-                  <div className="v">{run.combat.enemyName}</div>
-                  <div className="k">HP</div>
+                  <div className="k">Turn</div>
+                  <div className="v">{run.combat.initiativeOrder[run.combat.activeIndex]}</div>
+                  <div className="k">Enemies</div>
                   <div className="v">
-                    {run.combat.enemyHp}/{run.combat.enemyHpMax}
+                    {Object.values(run.combat.combatants).filter((c) => c.side === 'enemy' && c.hp > 0).length}
                   </div>
+                </div>
+                <div className="log" style={{ marginTop: 10 }}>
+                  {run.combat.initiativeOrder.map((id) => {
+                    const c = run.combat!.combatants[id]
+                    const active = id === run.combat!.initiativeOrder[run.combat!.activeIndex]
+                    return (
+                      <div key={id} className="logLine" style={{ opacity: active ? 1 : 0.75 }}>
+                        {active ? '> ' : ''}
+                        {id}: {c.name} (AC {c.ac}) HP {c.hp}/{c.hpMax}
+                      </div>
+                    )
+                  })}
                 </div>
               </>
             ) : null}

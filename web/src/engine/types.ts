@@ -1,6 +1,23 @@
 export type EncounterPhase = 'pre' | 'mid' | 'post'
 export type EncounterKind = 'combat' | 'social' | 'stealth' | 'barter' | 'trap' | 'hazard'
 
+export type AbilityKey = 'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha'
+
+export type DamageType =
+  | 'bludgeoning'
+  | 'piercing'
+  | 'slashing'
+  | 'acid'
+  | 'cold'
+  | 'fire'
+  | 'force'
+  | 'lightning'
+  | 'necrotic'
+  | 'poison'
+  | 'psychic'
+  | 'radiant'
+  | 'thunder'
+
 export type EncounterOption = {
   id: string
   label: string
@@ -17,12 +34,10 @@ export type Encounter = {
   text: { pre: string; mid: string; post: string }
   options: EncounterOption[]
 
-  // v0 combat payload (placeholder). We'll replace this with real monster groups later.
+  // v0 combat payload. This will move to data-driven encounter generation.
   combat?: {
-    enemyName: string
-    enemyHp: number
-    xpAward: number
-    enemyCr: number
+    monsters: Array<{ monsterId: string; count: number }>
+    xpAward?: number
   }
 
   // v0 non-combat payload (placeholder).
@@ -38,6 +53,9 @@ export type PlayerState = {
   hpMax: number
   ragesRemaining: number
   rageActive: boolean
+  recklessActive: boolean
+  abilities: Record<AbilityKey, number>
+  loadout: 'greataxe' | 'dual_handaxe' | 'battleaxe_shield'
 }
 
 export type Wallet = {
@@ -70,21 +88,49 @@ export type RouteGraph = {
   nodes: Record<string, RouteNode>
 }
 
-export type CombatTurn = 'player' | 'enemy'
-
 export type ActionEconomy = {
   actionAvailable: boolean
   bonusAvailable: boolean
   reactionAvailable: boolean
 }
 
+export type AttackKind = 'melee' | 'ranged'
+
+export type AttackProfile = {
+  id: string
+  name: string
+  kind: AttackKind
+  // For PCs, `toHit` is computed; for monsters, it can be explicit.
+  toHit?: number
+  ability?: AbilityKey
+  damage: string // dice expr, e.g. "1d12+3"
+  damageType: DamageType | null
+}
+
+export type CombatantSide = 'pc' | 'enemy'
+
+export type Combatant = {
+  id: string
+  side: CombatantSide
+  name: string
+  ac: number
+  hp: number
+  hpMax: number
+  abilities: Record<AbilityKey, number>
+  attacks: AttackProfile[]
+}
+
 export type CombatState = {
-  turn: CombatTurn
   round: number
-  economy: ActionEconomy
-  enemyName: string
-  enemyHp: number
-  enemyHpMax: number
+  initiativeOrder: string[] // combatant ids, highest first
+  activeIndex: number
+  economyById: Record<string, ActionEconomy>
+  combatants: Record<string, Combatant>
+
+  // Turn-scoped flags
+  pcMadeLightWeaponAttackThisTurn: boolean
+  // Until the start of the PC's next turn.
+  enemiesHaveAdvAgainstPc: boolean
 }
 
 export type RunState = {

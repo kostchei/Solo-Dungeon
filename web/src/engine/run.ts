@@ -1,8 +1,11 @@
 import { ENCOUNTERS } from '../content/encounters'
 import { INDIVIDUAL_TREASURE_BY_CR } from '../content/treasure'
+import { SRD_MONSTERS_BY_ID } from '../content/srd/monsters'
 import { rollDice } from './dice'
-import { clamp, d20, mulberry32 } from './rng'
-import type { CombatState, RouteGraph, RouteNode, RunState } from './types'
+import { clamp, mulberry32 } from './rng'
+import { rollD20Test } from './d20'
+import { abilityMod, proficiencyBonusByLevel } from './stats'
+import type { AbilityKey, ActionEconomy, AttackProfile, Combatant, CombatState, RouteGraph, RouteNode, RunState } from './types'
 
 const XP_TO_LEVEL: Array<{ level: number; totalXp: number }> = [
   { level: 2, totalXp: 300 },
@@ -48,6 +51,7 @@ function shortRest(rs: RunState): RunState {
     hp: clamp(rs.player.hp + heal, 0, rs.player.hpMax),
     ragesRemaining: clamp(rs.player.ragesRemaining + 1, 0, 2),
     rageActive: false,
+    recklessActive: false,
   }
   return appendLog({ ...rs, player }, `Short rest (HP=${player.hp}/${player.hpMax}, rages=${player.ragesRemaining}).`)
 }
@@ -93,7 +97,18 @@ export function initialRun(seed: number, graph: RouteGraph): RunState {
     encounterId: 'enc_entrance',
     usedSignatures: {},
     log: [`Run started (seed=${seed})`],
-    player: { level: 1, xp: 0, hp: 14, hpMax: 14, ragesRemaining: 2, rageActive: false },
+    // Default stats sum to 75 (per your constraint): 16+14+16+8+12+9 = 75
+    player: {
+      level: 1,
+      xp: 0,
+      hp: 15,
+      hpMax: 15,
+      ragesRemaining: 2,
+      rageActive: false,
+      recklessActive: false,
+      abilities: { str: 16, dex: 14, con: 16, int: 8, wis: 12, cha: 9 },
+      loadout: 'greataxe',
+    },
     wallet: { gp: 0, pp: 0 },
     combat: null,
   }
@@ -112,33 +127,208 @@ export function enterNode(rs0: RunState, graph: RouteGraph, nodeId: string): Run
   return rs
 }
 
+function pcAcFromUnarmoredDefense(rs: RunState) {
+  const base = 10 + abilityMod(rs.player.abilities.dex) + abilityMod(rs.player.abilities.con)
+  const shield = rs.player.loadout === 'battleaxe_shield' ? 2 : 0
+  return base + shield
+}
+
+function rageDamageBonus(level: number) {
+  if (level <= 8) return 2
+  if (level <= 15) return 3
+  return 4
+}
+
+function newEconomy(): ActionEconomy {
+  return { actionAvailable: true, bonusAvailable: true, reactionAvailable: true }
+}
+
+function buildPcCombatant(rs: RunState): Combatant {
+  const prof = proficiencyBonusByLevel(rs.player.level)
+  const strMod = abilityMod(rs.player.abilities.str)
+
+  const greataxe: AttackProfile = {
+    id: 'pc_greataxe',
+    name: 'Greataxe',
+    kind: 'melee',
+    ability: 'str',
+    damage: `1d12+${strMod}`,
+    damageType: 'slashing',
+  }
+
+  const handaxeMain: AttackProfile = {
+    id: 'pc_handaxe_main',
+    name: 'Handaxe (main hand)',
+    kind: 'melee',
+    ability: 'str',
+    damage: `1d6+${strMod}`,
+    damageType: 'slashing',
+  }
+
+  // Two-weapon fighting v0: offhand attack uses bonus action; does NOT add ability mod to damage.
+  // Rage damage bonus still applies if raging, since it's keyed to "attack using Strength and deal damage".
+  const handaxeOff: AttackProfile = {
+    id: 'pc_handaxe_off',
+    name: 'Handaxe (off hand)',
+    kind: 'melee',
+    ability: 'str',
+    damage: `1d6+0`,
+    damageType: 'slashing',
+  }
+
+  // toHit computed at runtime so we can apply advantage and temporary bonuses.
+  // Keep `ability` on each attack and compute: prof + ability mod.
+  void prof
+
+  const battleaxe: AttackProfile = {
+    id: 'pc_battleaxe',
+    name: 'Battleaxe',
+    kind: 'melee',
+    ability: 'str',
+    damage: `1d8+${strMod}`,
+    damageType: 'slashing',
+  }
+
+  const attacks =
+    rs.player.loadout === 'greataxe'
+      ? [greataxe]
+      : rs.player.loadout === 'battleaxe_shield'
+        ? [battleaxe]
+        : [handaxeMain, handaxeOff]
+
+  return {
+    id: 'pc1',
+    side: 'pc',
+    name: 'Human Barbarian',
+    ac: pcAcFromUnarmoredDefense(rs),
+    hp: rs.player.hp,
+    hpMax: rs.player.hpMax,
+    abilities: rs.player.abilities,
+    attacks,
+  }
+}
+
+function buildMonsterCombatants(encounterMonsters: Array<{ monsterId: string; count: number }>): Combatant[] {
+  const out: Combatant[] = []
+  for (const spec of encounterMonsters) {
+    const m = SRD_MONSTERS_BY_ID[spec.monsterId]
+    if (!m) continue
+    const ac = m.ac ?? 10
+    const hp = m.hpAvg ?? 1
+    const abilities: Record<AbilityKey, number> = {
+      str: m.abilities.str,
+      dex: m.abilities.dex,
+      con: m.abilities.con,
+      int: m.abilities.int,
+      wis: m.abilities.wis,
+      cha: m.abilities.cha,
+    }
+    const attacks: AttackProfile[] =
+      m.attacks?.map((a, idx) => ({
+        id: `${m.id}_atk_${idx}`,
+        name: a.name,
+        kind: 'melee',
+        toHit: a.toHit,
+        damage: a.damage,
+        damageType: (a.damageType as any) ?? null,
+      })) ?? []
+
+    for (let i = 0; i < spec.count; i++) {
+      out.push({
+        id: `${m.id}__${i + 1}`,
+        side: 'enemy',
+        name: m.name,
+        ac,
+        hp,
+        hpMax: hp,
+        abilities,
+        attacks,
+      })
+    }
+  }
+  return out
+}
+
+function rollInitiative(rs: RunState, combatants: Combatant[]): Array<{ id: string; init: number }> {
+  const rand = mulberry32((rs.seed ^ 0x1eaf_cafe) >>> 0)
+  return combatants.map((c) => {
+    const dexMod = abilityMod(c.abilities.dex)
+    const advState = c.side === 'pc' && rs.player.level >= 7 ? 'adv' : 'none'
+    const roll = rollD20Test(rand, { advState, modifiers: [{ label: 'DEX', value: dexMod }] })
+    // Log initiative breakdowns separately (we'll add events next).
+    return { id: c.id, init: roll.total }
+  })
+}
+
+function activeCombatant(combat: CombatState): Combatant {
+  const id = combat.initiativeOrder[combat.activeIndex]
+  const c = id ? combat.combatants[id] : null
+  if (!c) throw new Error('CombatState has no active combatant')
+  return c
+}
+
+function startTurn(combat0: CombatState, actorId: string): CombatState {
+  const economyById = { ...combat0.economyById, [actorId]: newEconomy() }
+  let combat: CombatState = { ...combat0, economyById }
+  if (actorId === 'pc1') {
+    combat = { ...combat, pcMadeLightWeaponAttackThisTurn: false, enemiesHaveAdvAgainstPc: false }
+  }
+  return combat
+}
+
+function endTurn(combat0: CombatState): CombatState {
+  const nextIndex = (combat0.activeIndex + 1) % combat0.initiativeOrder.length
+  const nextRound = nextIndex === 0 ? combat0.round + 1 : combat0.round
+  const nextId = combat0.initiativeOrder[nextIndex]!
+  let combat = { ...combat0, activeIndex: nextIndex, round: nextRound }
+  combat = startTurn(combat, nextId)
+  return combat
+}
+
 function startCombat(rs0: RunState): RunState {
   const e = ENCOUNTERS[rs0.encounterId]
   if (!e?.combat) return appendLog(rs0, 'ERROR: tried to start combat without combat payload.')
 
-  const combat: CombatState = {
-    turn: 'player',
+  const pc = buildPcCombatant(rs0)
+  const enemies = buildMonsterCombatants(e.combat.monsters)
+  if (enemies.length === 0) return appendLog(rs0, 'ERROR: combat encounter produced no enemies (missing SRD ids?).')
+
+  const all = [pc, ...enemies]
+  const inits = rollInitiative(rs0, all)
+  inits.sort((a, b) => b.init - a.init)
+  const initiativeOrder = inits.map((x) => x.id)
+
+  let combat: CombatState = {
     round: 1,
-    economy: { actionAvailable: true, bonusAvailable: true, reactionAvailable: true },
-    enemyName: e.combat.enemyName,
-    enemyHp: e.combat.enemyHp,
-    enemyHpMax: e.combat.enemyHp,
+    initiativeOrder,
+    activeIndex: 0,
+    economyById: Object.fromEntries(all.map((c) => [c.id, newEconomy()])),
+    combatants: Object.fromEntries(all.map((c) => [c.id, c])),
+    pcMadeLightWeaponAttackThisTurn: false,
+    enemiesHaveAdvAgainstPc: false,
   }
-  return appendLog({ ...rs0, phase: 'mid', combat }, `Combat started: ${e.title}`)
+  combat = startTurn(combat, initiativeOrder[0]!)
+
+  let rs = appendLog({ ...rs0, phase: 'mid', combat }, `Combat started: ${e.title}`)
+  rs = appendLog(rs, `Initiative order: ${initiativeOrder.join(', ')}`)
+  return rs
 }
 
 function resolveVictory(rs0: RunState): RunState {
   const e = ENCOUNTERS[rs0.encounterId]
   let rs: RunState = { ...rs0, phase: 'post', combat: null }
   if (e?.signature) rs = { ...rs, usedSignatures: { ...rs.usedSignatures, [e.signature]: true } }
+  // v0: keep XP award as WIP until we compute it from CR/group.
   if (e?.combat?.xpAward) rs = applyXp(rs, e.combat.xpAward)
 
   // v0 treasure: roll individual treasure based on enemy CR band and add to wallet.
-  if (e?.combat?.enemyCr != null) {
+  const first = e?.combat?.monsters?.[0]
+  const m = first ? SRD_MONSTERS_BY_ID[first.monsterId] : null
+  if (m?.cr != null) {
     const band = INDIVIDUAL_TREASURE_BY_CR.find((b) => {
-      if (e.combat!.enemyCr < b.band.minCr) return false
+      if (m.cr! < b.band.minCr) return false
       if (b.band.maxCr == null) return true
-      return e.combat!.enemyCr <= b.band.maxCr
+      return m.cr! <= b.band.maxCr
     })
     if (band) {
       const rand = mulberry32((rs.seed ^ rs.player.xp ^ rs.encounterId.length) >>> 0)
@@ -162,29 +352,121 @@ function resolveNonCombatSuccess(rs0: RunState, reason: string): RunState {
   return appendLog(rs, `Encounter resolved: ${e?.title ?? rs0.encounterId}`)
 }
 
-function enemyTurn(rs0: RunState): RunState {
+function applyDamageToCombatant(
+  rs0: RunState,
+  combat0: CombatState,
+  targetId: string,
+  rawDamage: number,
+  damageType: any,
+): { rs: RunState; combat: CombatState; applied: number } {
+  const t0 = combat0.combatants[targetId]
+  if (!t0) return { rs: rs0, combat: combat0, applied: 0 }
+
+  let applied = rawDamage
+  if (targetId === 'pc1' && rs0.player.rageActive && (damageType === 'bludgeoning' || damageType === 'piercing' || damageType === 'slashing')) {
+    applied = Math.floor(applied / 2)
+  }
+
+  const hp = clamp(t0.hp - applied, 0, t0.hpMax)
+  const t1: Combatant = { ...t0, hp }
+  const combat = { ...combat0, combatants: { ...combat0.combatants, [targetId]: t1 } }
+
+  let rs = rs0
+  if (targetId === 'pc1') {
+    rs = { ...rs0, player: { ...rs0.player, hp } }
+  }
+
+  return { rs, combat, applied }
+}
+
+function resolveAttack(
+  rs0: RunState,
+  combat0: CombatState,
+  attackerId: string,
+  targetId: string,
+  attack: AttackProfile,
+): { rs: RunState; combat: CombatState; hit: boolean } {
+  const attacker = combat0.combatants[attackerId]
+  const target = combat0.combatants[targetId]
+  if (!attacker || !target) return { rs: appendLog(rs0, 'ERROR: invalid attacker/target.'), combat: combat0, hit: false }
+
+  const rand = mulberry32((rs0.seed ^ combat0.round ^ attackerId.length ^ targetId.length ^ attack.id.length) >>> 0)
+
+  // Determine advantage state for this attack.
+  let advState: any = 'none'
+  if (attackerId === 'pc1' && rs0.player.recklessActive && attack.ability === 'str') advState = 'adv'
+  if (attackerId !== 'pc1' && targetId === 'pc1' && combat0.enemiesHaveAdvAgainstPc) advState = 'adv'
+
+  // Determine to-hit modifiers.
+  let toHitBonus = 0
+  const mods: Array<{ label: string; value: number }> = []
+
+  if (attackerId === 'pc1') {
+    const prof = proficiencyBonusByLevel(rs0.player.level)
+    const ability: AbilityKey = attack.ability ?? 'str'
+    const mod = abilityMod(rs0.player.abilities[ability])
+    toHitBonus = prof + mod
+    mods.push({ label: 'PROF', value: prof })
+    mods.push({ label: String(ability).toUpperCase(), value: mod })
+  } else {
+    toHitBonus = attack.toHit ?? 0
+    mods.push({ label: 'TO HIT', value: toHitBonus })
+  }
+
+  const d20Roll = rollD20Test(rand, { advState, modifiers: mods })
+  const nat = d20Roll.chosen
+  const autoHit = nat === 20
+  const autoMiss = nat === 1
+  const hit = autoHit ? true : autoMiss ? false : d20Roll.total >= target.ac
+
+  let rs = appendLog(
+    rs0,
+    `${attacker.name} uses ${attack.name} vs ${target.name}: d20=${d20Roll.dieA}${d20Roll.dieB ? `/${d20Roll.dieB}` : ''} (${d20Roll.advState}) -> ${d20Roll.chosen} + ${mods
+      .map((m) => `${m.label}${m.value >= 0 ? `+${m.value}` : `${m.value}`}`)
+      .join(' ')} = ${d20Roll.total} vs AC ${target.ac} => ${hit ? 'HIT' : 'MISS'}`,
+  )
+
+  if (!hit) return { rs, combat: combat0, hit: false }
+
+  // Damage roll
+  let dmg = rollDice(rand, attack.damage)
+
+  // Rage damage bonus applies when PC uses STR and deals damage.
+  if (attackerId === 'pc1' && rs0.player.rageActive && attack.ability === 'str') {
+    dmg += rageDamageBonus(rs0.player.level)
+  }
+
+  // Berserker Frenzy (level 3+) is WIP; will be added once subclass tracking exists.
+
+  const beforeHp = target.hp
+  const res = applyDamageToCombatant(rs, combat0, targetId, dmg, attack.damageType)
+  rs = res.rs
+  const combat = res.combat
+  rs = appendLog(rs, `Damage: ${dmg} ${attack.damageType ?? ''} (target HP ${beforeHp} -> ${combat.combatants[targetId]!.hp})`)
+
+  return { rs, combat, hit: true }
+}
+
+function enemyAiTurn(rs0: RunState): RunState {
   const c0 = rs0.combat
   if (!c0) return rs0
 
-  const rand = mulberry32((rs0.seed ^ c0.round ^ c0.enemyHpMax) >>> 0)
-  const roll = d20(rand)
-  const hit = roll >= 9 // placeholder "AC"
-  const dmg = hit ? 2 + Math.floor(rand() * 5) : 0 // 2-6
-  const hp = clamp(rs0.player.hp - dmg, 0, rs0.player.hpMax)
+  const actor = activeCombatant(c0)
+  if (actor.side !== 'enemy') return rs0
 
-  let rs = appendLog(rs0, `Enemy turn: roll=${roll} -> ${hit ? `hit for ${dmg}` : 'miss'}.`)
-  rs = { ...rs, player: { ...rs.player, hp } }
-  if (hp <= 0) {
-    return appendLog({ ...rs, phase: 'post', combat: null }, 'Defeat. (WIP: end run)')
+  const atk = actor.attacks[0]
+  if (!atk) {
+    const rs = appendLog(rs0, `${actor.name} has no attacks and wastes its turn.`)
+    return { ...rs, combat: endTurn(c0) }
   }
 
-  const c1: CombatState = {
-    ...c0,
-    turn: 'player',
-    round: c0.round + 1,
-    economy: { actionAvailable: true, bonusAvailable: true, reactionAvailable: true },
-  }
-  return appendLog({ ...rs, combat: c1 }, `Round ${c1.round}.`)
+  const res = resolveAttack(rs0, c0, actor.id, 'pc1', atk)
+  let rs = { ...res.rs, combat: res.combat }
+
+  if (rs.player.hp <= 0) return appendLog({ ...rs, phase: 'post', combat: null }, 'Defeat. (WIP: end run)')
+
+  rs = { ...rs, combat: endTurn(rs.combat!) }
+  return rs
 }
 
 export function handleOption(rs0: RunState, graph: RouteGraph, optionId: string): RunState {
@@ -216,7 +498,13 @@ export function handleOption(rs0: RunState, graph: RouteGraph, optionId: string)
   // Mid-phase: combat options.
   if (rs0.phase === 'mid' && rs0.combat) {
     const c0 = rs0.combat
-    const economy = c0.economy
+    const actor = activeCombatant(c0)
+    if (actor.id !== 'pc1') {
+      // If it's not the player's turn, let the player "advance" by clicking End Turn (or any button), but don't allow actions.
+      if (optionId === 'endTurn') return enemyAiTurn({ ...rs0, combat: c0 })
+      return appendLog(rs0, 'Waiting for enemy turn. Use End Turn to advance.')
+    }
+    const economy = c0.economyById[actor.id] ?? newEconomy()
 
     if (optionId === 'rage') {
       if (!economy.bonusAvailable) return appendLog(rs0, 'Bonus already spent this turn.')
@@ -226,47 +514,92 @@ export function handleOption(rs0: RunState, graph: RouteGraph, optionId: string)
         ragesRemaining: rs0.player.ragesRemaining - 1,
         rageActive: true,
       }
-      const c1: CombatState = { ...c0, economy: { ...economy, bonusAvailable: false } }
+      const c1: CombatState = { ...c0, economyById: { ...c0.economyById, [actor.id]: { ...economy, bonusAvailable: false } } }
       return appendLog({ ...rs0, player, combat: c1 }, 'Rage activated.')
     }
 
-    if (optionId === 'attack') {
-      if (c0.turn !== 'player') return appendLog(rs0, 'Not your turn.')
-      if (!economy.actionAvailable) return appendLog(rs0, 'Action already spent this turn.')
-      const rand = mulberry32((rs0.seed ^ c0.round ^ e.id.length) >>> 0)
-      const roll = d20(rand)
-      const hit = roll >= 10 // placeholder "to hit" vs AC
-      const base = 3 + Math.floor(rand() * 6) // 3-8
-      const dmg = hit ? base + (rs0.player.rageActive ? 2 : 0) : 0
-      const enemyHp = clamp(c0.enemyHp - dmg, 0, c0.enemyHpMax)
-      let rs = appendLog(rs0, `You attack: roll=${roll} -> ${hit ? `hit for ${dmg}` : 'miss'}.`)
-      const c1: CombatState = {
-        ...c0,
-        enemyHp,
-        economy: { ...economy, actionAvailable: false },
+    if (optionId === 'reckless') {
+      const player = { ...rs0.player, recklessActive: !rs0.player.recklessActive }
+      const combat = player.recklessActive ? { ...c0, enemiesHaveAdvAgainstPc: true } : { ...c0, enemiesHaveAdvAgainstPc: false }
+      return appendLog({ ...rs0, player, combat }, `Reckless Attack ${player.recklessActive ? 'ON' : 'OFF'}.`)
+    }
+
+    if (
+      optionId === 'attack_greataxe' ||
+      optionId === 'attack_battleaxe' ||
+      optionId === 'attack_handaxe_main' ||
+      optionId === 'attack_handaxe_off'
+    ) {
+      // Auto-equip the loadout implied by the chosen attack.
+      let desiredLoadout = rs0.player.loadout
+      if (optionId === 'attack_greataxe') desiredLoadout = 'greataxe'
+      if (optionId === 'attack_battleaxe') desiredLoadout = 'battleaxe_shield'
+      if (optionId === 'attack_handaxe_main' || optionId === 'attack_handaxe_off') desiredLoadout = 'dual_handaxe'
+
+      let rsEquip = rs0
+      let cEquip = c0
+      if (desiredLoadout !== rs0.player.loadout) {
+        const player = { ...rs0.player, loadout: desiredLoadout }
+        rsEquip = appendLog({ ...rs0, player }, `You switch loadout to ${desiredLoadout}.`)
+        // Update PC combatant sheet (AC/attacks) immediately.
+        const pc = buildPcCombatant(rsEquip)
+        cEquip = { ...c0, combatants: { ...c0.combatants, [pc.id]: pc } }
       }
-      rs = { ...rs, combat: c1 }
-      if (enemyHp <= 0) return resolveVictory(rs)
+
+      const isOff = optionId === 'attack_handaxe_off'
+      const spend = isOff ? 'bonusAvailable' : 'actionAvailable'
+      const economy2 = cEquip.economyById[actor.id] ?? economy
+      if (!economy2[spend]) return appendLog(rsEquip, `${isOff ? 'Bonus' : 'Action'} already spent this turn.`)
+      if (optionId === 'attack_handaxe_off' && !cEquip.pcMadeLightWeaponAttackThisTurn) {
+        return appendLog(rsEquip, 'You must first make a Light weapon attack with your action before you can make an off-hand attack. (v0 rule)')
+      }
+
+      // target selection v0: first living enemy
+      const targetId = cEquip.initiativeOrder.find((id) => cEquip.combatants[id]?.side === 'enemy' && cEquip.combatants[id]!.hp > 0)
+      if (!targetId) return resolveVictory({ ...rs0, combat: null, phase: 'post' })
+
+      const actor2 = cEquip.combatants[actor.id]!
+      const atk2 = actor2.attacks.find((a) => a.id === `pc_${optionId.replace('attack_', '')}`)
+      if (!atk2) return appendLog(rsEquip, 'ERROR: missing equipped attack profile.')
+
+      const res = resolveAttack(rsEquip, cEquip, actor.id, targetId, atk2)
+      let combat = res.combat
+
+      // Spend economy and track light-weapon trigger for offhand.
+      const nextEco = { ...economy2, [spend]: false }
+      combat = { ...combat, economyById: { ...combat.economyById, [actor.id]: nextEco } }
+      if (optionId === 'attack_handaxe_main') combat = { ...combat, pcMadeLightWeaponAttackThisTurn: true }
+
+      let rs = { ...res.rs, combat }
+      if (combat.combatants[targetId]!.hp <= 0) {
+        // Remove dead isn't implemented yet; treat as victory if no enemies remain.
+        const anyAlive = Object.values(combat.combatants).some((c) => c.side === 'enemy' && c.hp > 0)
+        if (!anyAlive) return resolveVictory(rs)
+      }
       return rs
     }
 
     if (optionId === 'run') {
-      if (c0.turn !== 'player') return appendLog(rs0, 'Not your turn.')
       if (!economy.actionAvailable) return appendLog(rs0, 'Action already spent this turn.')
       const rand = mulberry32((rs0.seed ^ 0xa5a5a5a5 ^ c0.round) >>> 0)
-      const roll = d20(rand)
-      const success = roll >= 9
+      const roll = rollD20Test(rand, { advState: 'none', modifiers: [] })
+      const success = roll.chosen >= 9
       if (success) {
-        return appendLog({ ...rs0, phase: 'post', combat: null }, `Retreat successful (roll=${roll}). 0 XP by default.`)
+        return appendLog({ ...rs0, phase: 'post', combat: null }, `Retreat successful (roll=${roll.chosen}). 0 XP by default.`)
       }
-      const c1: CombatState = { ...c0, economy: { ...economy, actionAvailable: false } }
-      return appendLog({ ...rs0, combat: c1 }, `Retreat failed (roll=${roll}); you remain engaged.`)
+      const c1: CombatState = { ...c0, economyById: { ...c0.economyById, [actor.id]: { ...economy, actionAvailable: false } } }
+      return appendLog({ ...rs0, combat: c1 }, `Retreat failed (roll=${roll.chosen}); you remain engaged.`)
     }
 
     if (optionId === 'endTurn') {
-      if (c0.turn !== 'player') return appendLog(rs0, 'Not your turn.')
-      const c1: CombatState = { ...c0, turn: 'enemy' }
-      return enemyTurn({ ...rs0, combat: c1 })
+      // End PC turn -> advance to next combatant and run AI if it's an enemy.
+      let rs: RunState = { ...rs0, combat: endTurn(c0) }
+      // If next actor is enemy, auto-play enemy turn(s) until PC is up again or combat ends.
+      while (rs.combat && activeCombatant(rs.combat).side === 'enemy') {
+        rs = enemyAiTurn(rs)
+        if (rs.phase !== 'mid') break
+      }
+      return rs
     }
   }
 
