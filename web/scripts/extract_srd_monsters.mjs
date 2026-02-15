@@ -72,11 +72,12 @@ function parseAttacksFromAction(actionArr) {
 
     // 5etools often includes {@hit +X} and {@damage NdM+K}
     const hitMatch = text.match(/\{@hit\s*([+-]?\d+)\s*\}/i)
-    const dmgMatch = text.match(/\{@damage\s*([0-9]+d[0-9]+(?:[+-][0-9]+)?)\s*\}/i)
+    // Allow spaces inside the dice expression, e.g. "{@damage 1d6 + 2}".
+    const dmgMatch = text.match(/\{@damage\s*([0-9]+d[0-9]+(?:\s*[+-]\s*[0-9]+)?)\s*\}/i)
     if (!hitMatch || !dmgMatch) continue
 
     const toHit = Number.parseInt(hitMatch[1], 10)
-    const damage = dmgMatch[1]
+    const damage = String(dmgMatch[1]).replace(/\s+/g, '')
 
     // Try to read a damage type word right after the damage tag.
     // This is heuristic: "({@damage 1d6+2}) slashing damage"
