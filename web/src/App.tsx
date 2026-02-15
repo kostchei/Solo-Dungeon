@@ -10,6 +10,13 @@ function App() {
   const [run, setRun] = useState<RunState | null>(null)
   const [graph] = useState<RouteGraph>(() => buildRouteGraph())
 
+  const activeCombatantId = useMemo(() => {
+    if (!run?.combat) return null
+    return run.combat.initiativeOrder[run.combat.activeIndex] ?? null
+  }, [run])
+
+  const isPcTurn = activeCombatantId === 'pc1'
+
   const encounter = useMemo(() => {
     if (!run) return null
     return ENCOUNTERS[run.encounterId] ?? null
@@ -80,28 +87,102 @@ function App() {
             </div>
 
             <div className="row" style={{ flexWrap: 'wrap' }}>
-              {run.phase !== 'post'
-                ? encounter?.options
-                    .filter((o) => o.allowedPhases.includes(run.phase))
-                    .map((o) => {
-                      const pcEco = run.combat?.economyById['pc1']
-                      const needsOffhandEnabled = o.id === 'attack_handaxe_off'
-                      const isDual = run.player.loadout === 'dual_handaxe'
-                      const disabled =
-                        (o.cost?.action && run.combat && !pcEco?.actionAvailable) ||
-                        (o.cost?.bonus && run.combat && !pcEco?.bonusAvailable) ||
-                        (needsOffhandEnabled && (!isDual || (run.combat && !run.combat.pcMadeLightWeaponAttackThisTurn)))
-                      return (
-                        <button key={o.id} className="btn" onClick={() => onOption(o.id)} disabled={Boolean(disabled)}>
-                          {o.label}
-                        </button>
-                      )
-                    })
-                : graph.nodes[run.nodeId]?.edges.map((edge) => (
-                    <button key={edge.id} className="btn" onClick={() => onOption(edge.id)}>
-                      {edge.label}
-                    </button>
-                  ))}
+              {run.phase !== 'post' ? (
+                (() => {
+                  const opts = (encounter?.options ?? []).filter((o) => o.allowedPhases.includes(run.phase))
+                  const isCombatMid = run.phase === 'mid' && Boolean(run.combat)
+                  const pcEco = run.combat?.economyById['pc1']
+                  const isDual = run.player.loadout === 'dual_handaxe'
+
+                  const actionOpts = opts.filter((o) => o.cost?.action)
+                  const bonusOpts = opts.filter((o) => o.cost?.bonus)
+                  const freeOpts = opts.filter((o) => !o.cost?.action && !o.cost?.bonus && o.id !== 'endTurn')
+                  const endTurnOpt = opts.find((o) => o.id === 'endTurn') ?? null
+
+                  const renderBtn = (o: (typeof opts)[number]) => {
+                    const needsOffhandEnabled = o.id === 'attack_handaxe_off'
+                    const disabledByEconomy =
+                      (o.cost?.action && run.combat && !pcEco?.actionAvailable) ||
+                      (o.cost?.bonus && run.combat && !pcEco?.bonusAvailable) ||
+                      (needsOffhandEnabled && (!isDual || (run.combat && !run.combat.pcMadeLightWeaponAttackThisTurn)))
+
+                    const disabledByTurn = isCombatMid && !isPcTurn && o.id !== 'endTurn'
+                    const disabled = Boolean(disabledByEconomy || disabledByTurn)
+
+                    let label = o.label
+                    if (o.id === 'endTurn' && isCombatMid && !isPcTurn && activeCombatantId) {
+                      const name = run.combat?.combatants[activeCombatantId]?.name ?? 'Enemy'
+                      label = `Resolve ${name} Turn`
+                    }
+
+                    return (
+                      <button key={o.id} className="btn" onClick={() => onOption(o.id)} disabled={disabled}>
+                        {label}
+                      </button>
+                    )
+                  }
+
+                  return (
+                    <>
+                      {isCombatMid ? (
+                        <div className="hint" style={{ marginTop: 0 }}>
+                          On your turn you can take 1 Action and 1 Bonus Action. Reactions happen on triggers (WIP).
+                        </div>
+                      ) : null}
+
+                      {actionOpts.length ? (
+                        <div style={{ width: '100%' }}>
+                          <div className="sectionTitle" style={{ marginTop: 12 }}>
+                            Action
+                          </div>
+                          <div className="row" style={{ flexWrap: 'wrap' }}>
+                            {actionOpts.map(renderBtn)}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {bonusOpts.length ? (
+                        <div style={{ width: '100%' }}>
+                          <div className="sectionTitle" style={{ marginTop: 12 }}>
+                            Bonus Action
+                          </div>
+                          <div className="row" style={{ flexWrap: 'wrap' }}>
+                            {bonusOpts.map(renderBtn)}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {freeOpts.length ? (
+                        <div style={{ width: '100%' }}>
+                          <div className="sectionTitle" style={{ marginTop: 12 }}>
+                            Other
+                          </div>
+                          <div className="row" style={{ flexWrap: 'wrap' }}>
+                            {freeOpts.map(renderBtn)}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {endTurnOpt ? (
+                        <div style={{ width: '100%' }}>
+                          <div className="sectionTitle" style={{ marginTop: 12 }}>
+                            Turn
+                          </div>
+                          <div className="row" style={{ flexWrap: 'wrap' }}>
+                            {renderBtn(endTurnOpt)}
+                          </div>
+                        </div>
+                      ) : null}
+                    </>
+                  )
+                })()
+              ) : (
+                graph.nodes[run.nodeId]?.edges.map((edge) => (
+                  <button key={edge.id} className="btn" onClick={() => onOption(edge.id)}>
+                    {edge.label}
+                  </button>
+                ))
+              )}
             </div>
           </section>
 
@@ -135,7 +216,15 @@ function App() {
                 </div>
                 <div className="kv">
                   <div className="k">Turn</div>
-                  <div className="v">{run.combat.initiativeOrder[run.combat.activeIndex]}</div>
+                  <div className="v">
+                    {activeCombatantId}{activeCombatantId === 'pc1' ? ' (you)' : ''}
+                  </div>
+                  <div className="k">Action</div>
+                  <div className="v">{run.combat.economyById['pc1']?.actionAvailable ? 'ready' : 'spent'}</div>
+                  <div className="k">Bonus</div>
+                  <div className="v">{run.combat.economyById['pc1']?.bonusAvailable ? 'ready' : 'spent'}</div>
+                  <div className="k">Reaction</div>
+                  <div className="v">{run.combat.economyById['pc1']?.reactionAvailable ? 'ready' : 'spent'}</div>
                   <div className="k">Enemies</div>
                   <div className="v">
                     {Object.values(run.combat.combatants).filter((c) => c.side === 'enemy' && c.hp > 0).length}
