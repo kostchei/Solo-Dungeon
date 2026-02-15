@@ -1,4 +1,6 @@
 import { ENCOUNTERS } from '../content/encounters'
+import { INDIVIDUAL_TREASURE_BY_CR } from '../content/treasure'
+import { rollDice } from './dice'
 import { clamp, d20, mulberry32 } from './rng'
 import type { CombatState, RouteGraph, RouteNode, RunState } from './types'
 
@@ -92,6 +94,7 @@ export function initialRun(seed: number, graph: RouteGraph): RunState {
     usedSignatures: {},
     log: [`Run started (seed=${seed})`],
     player: { level: 1, xp: 0, hp: 14, hpMax: 14, ragesRemaining: 2, rageActive: false },
+    wallet: { gp: 0, pp: 0 },
     combat: null,
   }
 
@@ -129,6 +132,25 @@ function resolveVictory(rs0: RunState): RunState {
   let rs: RunState = { ...rs0, phase: 'post', combat: null }
   if (e?.signature) rs = { ...rs, usedSignatures: { ...rs.usedSignatures, [e.signature]: true } }
   if (e?.combat?.xpAward) rs = applyXp(rs, e.combat.xpAward)
+
+  // v0 treasure: roll individual treasure based on enemy CR band and add to wallet.
+  if (e?.combat?.enemyCr != null) {
+    const band = INDIVIDUAL_TREASURE_BY_CR.find((b) => {
+      if (e.combat!.enemyCr < b.band.minCr) return false
+      if (b.band.maxCr == null) return true
+      return e.combat!.enemyCr <= b.band.maxCr
+    })
+    if (band) {
+      const rand = mulberry32((rs.seed ^ rs.player.xp ^ rs.encounterId.length) >>> 0)
+      const base = rollDice(rand, band.amount.expr)
+      const mult = band.amount.multiplier ?? 1
+      const gained = base * mult
+      const wallet = { ...rs.wallet, [band.currency]: (rs.wallet[band.currency] ?? 0) + gained }
+      rs = { ...rs, wallet }
+      rs = appendLog(rs, `Treasure: +${gained} ${band.currency} (roll ${band.amount.expr}${mult !== 1 ? ` * ${mult}` : ''}).`)
+    }
+  }
+
   return appendLog(rs, 'Victory.')
 }
 

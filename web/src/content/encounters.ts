@@ -30,7 +30,7 @@ export const ENCOUNTERS: Record<string, Encounter> = {
       mid: 'Combat: choose your actions. Rage is suggested in round 1 if you want it.',
       post: 'The corridor is still again. You wipe blood from your forearm.',
     },
-    combat: { enemyName: 'Rat Pack', enemyHp: 12, xpAward: 50 },
+    combat: { enemyName: 'Rat Pack', enemyHp: 12, xpAward: 50, enemyCr: 0.25 },
     options: [
       { id: 'startCombat', label: 'Fight', allowedPhases: ['pre'] },
       { id: 'attack', label: 'Action: Attack', allowedPhases: ['mid'], cost: { action: true } },
@@ -52,7 +52,7 @@ export const ENCOUNTERS: Record<string, Encounter> = {
       mid: 'Combat: it fights without fear.',
       post: 'The bones collapse into a heap.',
     },
-    combat: { enemyName: 'Skeleton', enemyHp: 16, xpAward: 100 },
+    combat: { enemyName: 'Skeleton', enemyHp: 16, xpAward: 100, enemyCr: 0.25 },
     options: [
       { id: 'startCombat', label: 'Fight', allowedPhases: ['pre'] },
       { id: 'attack', label: 'Action: Attack', allowedPhases: ['mid'], cost: { action: true } },
@@ -81,4 +81,3 @@ export const ENCOUNTERS: Record<string, Encounter> = {
     ],
   },
 }
-

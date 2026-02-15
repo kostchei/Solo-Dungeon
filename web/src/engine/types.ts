@@ -22,6 +22,7 @@ export type Encounter = {
     enemyName: string
     enemyHp: number
     xpAward: number
+    enemyCr: number
   }
 
   // v0 non-combat payload (placeholder).
@@ -37,6 +38,11 @@ export type PlayerState = {
   hpMax: number
   ragesRemaining: number
   rageActive: boolean
+}
+
+export type Wallet = {
+  gp: number
+  pp: number
 }
 
 export type RouteEdge = {
@@ -89,6 +95,6 @@ export type RunState = {
   usedSignatures: Record<string, boolean>
   log: string[]
   player: PlayerState
+  wallet: Wallet
   combat: CombatState | null
 }
-

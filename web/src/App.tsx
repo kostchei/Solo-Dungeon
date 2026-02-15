@@ -117,6 +117,10 @@ function App() {
               <div className="v">{run.player.ragesRemaining}</div>
               <div className="k">Rage</div>
               <div className="v">{run.player.rageActive ? 'active' : 'off'}</div>
+              <div className="k">GP</div>
+              <div className="v">{run.wallet.gp}</div>
+              <div className="k">PP</div>
+              <div className="v">{run.wallet.pp}</div>
             </div>
 
             {run.combat ? (
