@@ -22,7 +22,9 @@ export function parseDice(expr: string): DiceParse | null {
 }
 
 export function rollDice(rand: () => number, expr: string): number {
-  const p = parseDice(expr)
+  const t = expr.replace(/\s+/g, '')
+  if (/^[+-]?\d+$/.test(t)) return Number.parseInt(t, 10)
+  const p = parseDice(t)
   if (!p) throw new Error(`Unsupported dice expr: ${expr}`)
   let total = p.modifier
   for (let i = 0; i < p.count; i++) {
@@ -38,4 +40,3 @@ export function rollInt(rand: () => number, minInclusive: number, maxInclusive: 
   const v = min + Math.floor(rand() * (max - min + 1))
   return clamp(v, min, max)
 }
-

@@ -72,17 +72,35 @@ function parseAttacksFromAction(actionArr) {
 
     // 5etools often includes {@hit +X} and {@damage NdM+K}
     const hitMatch = text.match(/\{@hit\s*([+-]?\d+)\s*\}/i)
+
+    // Damage can be expressed as dice ({@damage 1d6 + 2}) or as a flat number ({@h}1 piercing damage).
+    let damage = null
+    let dmgIndex = null
+    let dmgLen = 0
+
     // Allow spaces inside the dice expression, e.g. "{@damage 1d6 + 2}".
     const dmgMatch = text.match(/\{@damage\s*([0-9]+d[0-9]+(?:\s*[+-]\s*[0-9]+)?)\s*\}/i)
-    if (!hitMatch || !dmgMatch) continue
+    if (dmgMatch) {
+      damage = String(dmgMatch[1]).replace(/\s+/g, '')
+      dmgIndex = dmgMatch.index ?? null
+      dmgLen = dmgMatch[0].length
+    } else {
+      const flat = text.match(/\{@h\}\s*([0-9]+)\b/i)
+      if (flat) {
+        damage = String(flat[1])
+        dmgIndex = flat.index ?? null
+        dmgLen = flat[0].length
+      }
+    }
+
+    if (!hitMatch || !damage) continue
 
     const toHit = Number.parseInt(hitMatch[1], 10)
-    const damage = String(dmgMatch[1]).replace(/\s+/g, '')
 
     // Try to read a damage type word right after the damage tag.
     // This is heuristic: "({@damage 1d6+2}) slashing damage"
     let damageType = null
-    const after = text.slice((dmgMatch.index ?? 0) + dmgMatch[0].length)
+    const after = text.slice((dmgIndex ?? 0) + dmgLen)
     const typeMatch = after.match(/\b(bludgeoning|piercing|slashing|acid|cold|fire|force|lightning|necrotic|poison|psychic|radiant|thunder)\b/i)
     if (typeMatch) damageType = typeMatch[1].toLowerCase()
 
