@@ -2,10 +2,33 @@ import { ENCOUNTERS } from '../content/encounters'
 import { INDIVIDUAL_TREASURE_BY_CR } from '../content/treasure'
 import { SRD_MONSTERS_BY_ID } from '../content/srd/monsters'
 import { rollDice } from './dice'
+import { hash32 } from './hash'
 import { clamp, mulberry32 } from './rng'
-import { rollD20Test } from './d20'
+import { rollD20Test, type AdvState } from './d20'
 import { abilityMod, proficiencyBonusByLevel } from './stats'
+import { formatCr, xpForCr } from './xp'
 import type { AbilityKey, ActionEconomy, AttackProfile, Combatant, CombatState, RouteGraph, RouteNode, RunState } from './types'
+
+const DAMAGE_TYPES: ReadonlySet<string> = new Set([
+  'bludgeoning',
+  'piercing',
+  'slashing',
+  'acid',
+  'cold',
+  'fire',
+  'force',
+  'lightning',
+  'necrotic',
+  'poison',
+  'psychic',
+  'radiant',
+  'thunder',
+])
+
+function parseDamageType(dt: string | null): AttackProfile['damageType'] {
+  if (!dt) return null
+  return DAMAGE_TYPES.has(dt) ? (dt as AttackProfile['damageType']) : null
+}
 
 const XP_TO_LEVEL: Array<{ level: number; totalXp: number }> = [
   { level: 2, totalXp: 300 },
@@ -21,7 +44,7 @@ const XP_TO_LEVEL: Array<{ level: number; totalXp: number }> = [
 ]
 
 function applyXp(rs: RunState, gained: number): RunState {
-  let xp = rs.player.xp + gained
+  const xp = rs.player.xp + gained
   let level = rs.player.level
   let leveledUp = false
 
@@ -40,6 +63,23 @@ function applyXp(rs: RunState, gained: number): RunState {
   out = appendLog(out, `+${gained} XP (XP=${out.player.xp}, level=${out.player.level}).`)
   if (leveledUp) out = appendLog(out, 'Level up reached. (WIP: apply choices)')
   return out
+}
+
+function computeCombatXpFromMonsters(
+  monsters: Array<{ monsterId: string; count: number }>,
+): { total: number; breakdown: string } {
+  let total = 0
+  const parts: string[] = []
+  for (const spec of monsters) {
+    const m = SRD_MONSTERS_BY_ID[spec.monsterId]
+    const cr = m?.cr ?? null
+    const each = xpForCr(cr)
+    const gained = each * spec.count
+    total += gained
+    const name = m?.name ?? spec.monsterId
+    parts.push(`${name} (CR ${formatCr(cr)}) x${spec.count}=${gained}`)
+  }
+  return { total, breakdown: parts.join(', ') }
 }
 
 function shortRest(rs: RunState): RunState {
@@ -64,7 +104,7 @@ function nodeToEncounterId(rs: RunState, node: RouteNode): { rs: RunState; encou
   if ('encounterId' in node) return { rs, encounterId: node.encounterId }
 
   // Pool selection: avoid repeated combat signatures if possible.
-  const rand = mulberry32((rs.seed ^ node.id.length ^ rs.player.level) >>> 0)
+  const rand = mulberry32((rs.seed ^ hash32(node.id) ^ rs.player.level) >>> 0)
   const pool = [...node.encounterPool]
   // Shuffle
   for (let i = pool.length - 1; i > 0; i--) {
@@ -230,7 +270,7 @@ function buildMonsterCombatants(encounterMonsters: Array<{ monsterId: string; co
         kind: 'melee',
         toHit: a.toHit,
         damage: a.damage,
-        damageType: (a.damageType as any) ?? null,
+        damageType: parseDamageType(a.damageType),
       })) ?? []
 
     for (let i = 0; i < spec.count; i++) {
@@ -250,7 +290,7 @@ function buildMonsterCombatants(encounterMonsters: Array<{ monsterId: string; co
 }
 
 function rollInitiative(rs: RunState, combatants: Combatant[]): Array<{ id: string; init: number }> {
-  const rand = mulberry32((rs.seed ^ 0x1eaf_cafe) >>> 0)
+  const rand = mulberry32((rs.seed ^ 0x1eaf_cafe ^ hash32(rs.nodeId) ^ hash32(rs.encounterId)) >>> 0)
   return combatants.map((c) => {
     const dexMod = abilityMod(c.abilities.dex)
     const advState = c.side === 'pc' && rs.player.level >= 7 ? 'adv' : 'none'
@@ -277,24 +317,41 @@ function startTurn(combat0: CombatState, actorId: string): CombatState {
 }
 
 function endTurn(combat0: CombatState): CombatState {
-  const nextIndex = (combat0.activeIndex + 1) % combat0.initiativeOrder.length
-  const nextRound = nextIndex === 0 ? combat0.round + 1 : combat0.round
-  const nextId = combat0.initiativeOrder[nextIndex]!
-  let combat = { ...combat0, activeIndex: nextIndex, round: nextRound }
-  combat = startTurn(combat, nextId)
-  return combat
+  const len = combat0.initiativeOrder.length
+  if (len === 0) return combat0
+
+  let idx = combat0.activeIndex
+  let round = combat0.round
+  for (let steps = 0; steps < len; steps++) {
+    idx = (idx + 1) % len
+    if (idx === 0) round += 1
+    const nextId = combat0.initiativeOrder[idx]!
+    const c = combat0.combatants[nextId]
+    if (c && c.hp > 0) {
+      let combat = { ...combat0, activeIndex: idx, round }
+      combat = startTurn(combat, nextId)
+      return combat
+    }
+  }
+
+  // All combatants appear dead; callers should end combat explicitly.
+  return combat0
 }
 
 function startCombat(rs0: RunState): RunState {
   const e = ENCOUNTERS[rs0.encounterId]
   if (!e?.combat) return appendLog(rs0, 'ERROR: tried to start combat without combat payload.')
 
-  const pc = buildPcCombatant(rs0)
+  // Once combat begins, count this encounter signature as "seen" to enforce no repeats even on retreat.
+  let rsPre: RunState = rs0
+  if (e.signature) rsPre = { ...rs0, usedSignatures: { ...rs0.usedSignatures, [e.signature]: true } }
+
+  const pc = buildPcCombatant(rsPre)
   const enemies = buildMonsterCombatants(e.combat.monsters)
-  if (enemies.length === 0) return appendLog(rs0, 'ERROR: combat encounter produced no enemies (missing SRD ids?).')
+  if (enemies.length === 0) return appendLog(rsPre, 'ERROR: combat encounter produced no enemies (missing SRD ids?).')
 
   const all = [pc, ...enemies]
-  const inits = rollInitiative(rs0, all)
+  const inits = rollInitiative(rsPre, all)
   inits.sort((a, b) => b.init - a.init)
   const initiativeOrder = inits.map((x) => x.id)
 
@@ -309,7 +366,7 @@ function startCombat(rs0: RunState): RunState {
   }
   combat = startTurn(combat, initiativeOrder[0]!)
 
-  let rs = appendLog({ ...rs0, phase: 'mid', combat }, `Combat started: ${e.title}`)
+  let rs = appendLog({ ...rsPre, phase: 'mid', combat }, `Combat started: ${e.title}`)
   rs = appendLog(rs, `Initiative order: ${initiativeOrder.join(', ')}`)
   return rs
 }
@@ -318,20 +375,36 @@ function resolveVictory(rs0: RunState): RunState {
   const e = ENCOUNTERS[rs0.encounterId]
   let rs: RunState = { ...rs0, phase: 'post', combat: null }
   if (e?.signature) rs = { ...rs, usedSignatures: { ...rs.usedSignatures, [e.signature]: true } }
-  // v0: keep XP award as WIP until we compute it from CR/group.
-  if (e?.combat?.xpAward) rs = applyXp(rs, e.combat.xpAward)
+
+  if (e?.combat) {
+    if (e.combat.xpAward != null) {
+      rs = applyXp(rs, e.combat.xpAward)
+    } else {
+      const xp = computeCombatXpFromMonsters(e.combat.monsters)
+      if (xp.total > 0) {
+        rs = appendLog(rs, `Combat XP (by CR): ${xp.total} (${xp.breakdown}).`)
+        rs = applyXp(rs, xp.total)
+      } else {
+        rs = appendLog(rs, 'Combat XP: 0 (missing CR data).')
+      }
+    }
+  }
 
   // v0 treasure: roll individual treasure based on enemy CR band and add to wallet.
-  const first = e?.combat?.monsters?.[0]
-  const m = first ? SRD_MONSTERS_BY_ID[first.monsterId] : null
-  if (m?.cr != null) {
+  let maxCr: number | null = null
+  for (const spec of e?.combat?.monsters ?? []) {
+    const m = SRD_MONSTERS_BY_ID[spec.monsterId]
+    if (m?.cr == null) continue
+    maxCr = maxCr == null ? m.cr : Math.max(maxCr, m.cr)
+  }
+  if (maxCr != null) {
     const band = INDIVIDUAL_TREASURE_BY_CR.find((b) => {
-      if (m.cr! < b.band.minCr) return false
+      if (maxCr! < b.band.minCr) return false
       if (b.band.maxCr == null) return true
-      return m.cr! <= b.band.maxCr
+      return maxCr! <= b.band.maxCr
     })
     if (band) {
-      const rand = mulberry32((rs.seed ^ rs.player.xp ^ rs.encounterId.length) >>> 0)
+      const rand = mulberry32((rs.seed ^ rs.player.xp ^ hash32(rs.encounterId) ^ rs.log.length) >>> 0)
       const base = rollDice(rand, band.amount.expr)
       const mult = band.amount.multiplier ?? 1
       const gained = base * mult
@@ -357,7 +430,7 @@ function applyDamageToCombatant(
   combat0: CombatState,
   targetId: string,
   rawDamage: number,
-  damageType: any,
+  damageType: AttackProfile['damageType'],
 ): { rs: RunState; combat: CombatState; applied: number } {
   const t0 = combat0.combatants[targetId]
   if (!t0) return { rs: rs0, combat: combat0, applied: 0 }
@@ -390,10 +463,12 @@ function resolveAttack(
   const target = combat0.combatants[targetId]
   if (!attacker || !target) return { rs: appendLog(rs0, 'ERROR: invalid attacker/target.'), combat: combat0, hit: false }
 
-  const rand = mulberry32((rs0.seed ^ combat0.round ^ attackerId.length ^ targetId.length ^ attack.id.length) >>> 0)
+  const rand = mulberry32(
+    (rs0.seed ^ combat0.round ^ hash32(attackerId) ^ hash32(targetId) ^ hash32(attack.id) ^ rs0.log.length) >>> 0,
+  )
 
   // Determine advantage state for this attack.
-  let advState: any = 'none'
+  let advState: AdvState = 'none'
   if (attackerId === 'pc1' && rs0.player.recklessActive && attack.ability === 'str') advState = 'adv'
   if (attackerId !== 'pc1' && targetId === 'pc1' && combat0.enemiesHaveAdvAgainstPc) advState = 'adv'
 
@@ -463,13 +538,14 @@ function enemyAiTurn(rs0: RunState): RunState {
   const res = resolveAttack(rs0, c0, actor.id, 'pc1', atk)
   let rs = { ...res.rs, combat: res.combat }
 
-  if (rs.player.hp <= 0) return appendLog({ ...rs, phase: 'post', combat: null }, 'Defeat. (WIP: end run)')
+  if (rs.player.hp <= 0) return appendLog({ ...rs, phase: 'post', combat: null }, 'Defeat.')
 
   rs = { ...rs, combat: endTurn(rs.combat!) }
   return rs
 }
 
 export function handleOption(rs0: RunState, graph: RouteGraph, optionId: string): RunState {
+  if (rs0.player.hp <= 0) return appendLog(rs0, 'You are defeated and cannot continue. End the run.')
   const e = ENCOUNTERS[rs0.encounterId]
   const node = graph.nodes[rs0.nodeId]
   if (!node || !e) return rs0
@@ -570,9 +646,9 @@ export function handleOption(rs0: RunState, graph: RouteGraph, optionId: string)
       combat = { ...combat, economyById: { ...combat.economyById, [actor.id]: nextEco } }
       if (optionId === 'attack_handaxe_main') combat = { ...combat, pcMadeLightWeaponAttackThisTurn: true }
 
-      let rs = { ...res.rs, combat }
+      const rs = { ...res.rs, combat }
       if (combat.combatants[targetId]!.hp <= 0) {
-        // Remove dead isn't implemented yet; treat as victory if no enemies remain.
+        // Treat as victory if no enemies remain.
         const anyAlive = Object.values(combat.combatants).some((c) => c.side === 'enemy' && c.hp > 0)
         if (!anyAlive) return resolveVictory(rs)
       }
@@ -581,7 +657,7 @@ export function handleOption(rs0: RunState, graph: RouteGraph, optionId: string)
 
     if (optionId === 'run') {
       if (!economy.actionAvailable) return appendLog(rs0, 'Action already spent this turn.')
-      const rand = mulberry32((rs0.seed ^ 0xa5a5a5a5 ^ c0.round) >>> 0)
+      const rand = mulberry32((rs0.seed ^ 0xa5a5a5a5 ^ c0.round ^ hash32(rs0.encounterId) ^ rs0.log.length) >>> 0)
       const roll = rollD20Test(rand, { advState: 'none', modifiers: [] })
       const success = roll.chosen >= 9
       if (success) {

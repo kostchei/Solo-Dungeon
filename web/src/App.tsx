@@ -57,8 +57,8 @@ function App() {
             </button>
           </div>
           <div className="hint">
-            This is a scaffold. Next steps: real encounter data, XP by CR, action/bonus/reaction rules, and uniqueness
-            enforcement for combat signatures.
+            This is a scaffold. Next steps: more encounter content, real non-combat resolution (checks + consequences),
+            reactions on triggers, and richer combat event summaries.
           </div>
         </div>
       ) : (

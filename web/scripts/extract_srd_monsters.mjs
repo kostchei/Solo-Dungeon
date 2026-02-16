@@ -171,12 +171,10 @@ async function main() {
   const destFile = path.join(destDir, 'monsters.srd.min.json')
   await fs.writeFile(destFile, JSON.stringify(out, null, 2) + '\n', 'utf8')
 
-  // eslint-disable-next-line no-console
   console.log(`Wrote ${out.length} SRD monsters (CR <= ${maxCr}) -> ${destFile}`)
 }
 
 main().catch((e) => {
-  // eslint-disable-next-line no-console
   console.error(e)
   process.exit(1)
 })
